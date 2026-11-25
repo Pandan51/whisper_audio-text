@@ -16,4 +16,5 @@ CMD ["ct2-transformers-converter", \
      "--model", "moravianai/CzechSpeech", \
      "--output_dir", "/models/czechspeech-ct2", \
      "--copy_files", "tokenizer.json", "preprocessor_config.json", \
-     "--quantization", "int8"]
+     "--quantization", "int8", \
+     "--force"]

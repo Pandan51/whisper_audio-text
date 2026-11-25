@@ -314,19 +314,24 @@ class Transcriber:
         with self._lock:
             if key in self._loaded:
                 return True
-        return Path(spec.source).is_dir() if spec.is_local else True
+        if spec.is_local:
+            p = Path(spec.source)
+            return p.is_dir() and (p / "model.bin").is_file()
+        return True
 
     def _load(self, key: str) -> WhisperModel:
         with self._lock:
             if key in self._loaded:
                 return self._loaded[key]
             spec = MODELS[key]
-            if spec.is_local and not Path(spec.source).is_dir():
-                raise ModelNotAvailableError(
-                    f"Model '{key}' not found at '{spec.source}'. Convert it first "
-                    f"(see SETUP at the top of transcriber.py) or set "
-                    f"CZECHSPEECH_MODEL_DIR."
-                )
+            if spec.is_local:
+                p = Path(spec.source)
+                if not (p.is_dir() and (p / "model.bin").is_file()):
+                    raise ModelNotAvailableError(
+                        f"Model '{key}' not found at '{spec.source}'. Convert it first "
+                        f"(see SETUP at the top of transcriber.py) or set "
+                        f"CZECHSPEECH_MODEL_DIR."
+                    )
             log.info("Loading model '%s' from %s", key, spec.source)
             try:
                 model = WhisperModel(
@@ -412,7 +417,17 @@ class Transcriber:
             log.warning(message)
 
         # 2. Transcribe with the strategy the model needs.
-        whisper = self._load(key)
+        try:
+            whisper = self._load(key)
+        except ModelNotAvailableError as exc:
+            if model == "auto" and key != DEFAULT_MODEL:
+                log.warning("Could not load '%s' (%s); falling back to '%s'", key, exc, DEFAULT_MODEL)
+                key = DEFAULT_MODEL
+                spec = MODELS[key]
+                whisper = self._load(key)
+            else:
+                raise
+
         if spec.strategy == "batched":
             raw_segments, _ = BatchedInferencePipeline(model=whisper).transcribe(
                 audio,
