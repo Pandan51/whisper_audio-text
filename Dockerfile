@@ -1,4 +1,4 @@
-# Runtime image: only what transcriber.py needs. No torch, no transformers.
+# Runtime image: only what transcriber.py and server.py need. No torch, no transformers.
 FROM python:3.12-slim
 
 # HOME=/tmp: the container may run as your user ID, which has no home folder inside.
@@ -17,7 +17,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY transcriber.py .
+COPY server.py .
 
-# By default, runs as a folder-watching service; can be overridden with audio file arguments.
-ENTRYPOINT ["python", "transcriber.py"]
-CMD ["--watch"]
+EXPOSE 8000
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]

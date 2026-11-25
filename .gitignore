@@ -4,10 +4,17 @@ data/input/*
 data/output/*
 !data/output/.gitkeep
 
+data/error/*
+!data/error/.gitkeep
+
 models/czechspeech-ct2/*
 !models/czechspeech-ct2/.gitkeep
 
 models/hf/*
 !models/hf/.gitkeep
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
 
 .idea

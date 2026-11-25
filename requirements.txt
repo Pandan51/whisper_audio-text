@@ -3,3 +3,6 @@
 # After changing this file, run ./update-lock.sh — the Docker build installs from requirements.lock.
 faster-whisper==1.2.1
 av==16.1.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.18
