@@ -18,5 +18,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY transcriber.py .
 
-# Everything after the service name in `docker compose run` becomes transcriber.py arguments.
+# By default, runs as a folder-watching service; can be overridden with audio file arguments.
 ENTRYPOINT ["python", "transcriber.py"]
+CMD ["--watch"]
