@@ -1,23 +1,29 @@
 """
 server.py - FastAPI HTTP server for Whisper speech-to-text service.
 Provides REST endpoints:
-  POST /transcribe - Upload audio file and receive transcript (JSON or plain text)
+  POST /transcribe - Queue an audio file for async transcription and POST the JSON result file back
   GET  /health     - Health check
 """
 
+import asyncio
+import json
 import logging
 import os
 import shutil
 import tempfile
-from contextlib import asynccontextmanager
+import uuid
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse
 
 from transcriber import (
+    MODELS,
     AudioDecodeError,
     ModelNotAvailableError,
     Transcriber,
@@ -32,6 +38,8 @@ logging.basicConfig(
 )
 
 transcriber_instance: Optional[Transcriber] = None
+active_tasks: set[asyncio.Task] = set()
+_worker_semaphore: Optional[asyncio.Semaphore] = None
 
 
 def get_transcriber() -> Transcriber:
@@ -42,21 +50,203 @@ def get_transcriber() -> Transcriber:
     return transcriber_instance
 
 
+def _get_worker_semaphore() -> Optional[asyncio.Semaphore]:
+    global _worker_semaphore
+    max_workers = int(os.environ.get("WHISPER_MAX_WORKERS", "2"))
+    if max_workers <= 0:
+        return None
+    if _worker_semaphore is None:
+        _worker_semaphore = asyncio.Semaphore(max_workers)
+    return _worker_semaphore
+
+
+def _validate_callback_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="callback_url must be a valid http or https URL.",
+        )
+    return url
+
+
+def _save_upload_to_temp(upload: UploadFile, suffix: str) -> Path:
+    temp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    temp_path = Path(temp_file.name)
+    try:
+        with temp_file as dst:
+            shutil.copyfileobj(upload.file, dst)
+        return temp_path
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _build_success_payload(job_id: str, result) -> dict:
+    return {
+        "job_id": job_id,
+        "status": "completed",
+        "text": result.text,
+        "language": result.language,
+        "model": result.model,
+        "audio_seconds": round(result.audio_seconds, 2),
+        "elapsed_seconds": round(result.elapsed_seconds, 2),
+        "segments": [
+            {
+                "start": round(s.start, 2),
+                "end": round(s.end, 2),
+                "text": s.text,
+            }
+            for s in result.segments
+        ],
+    }
+
+
+def _build_failure_payload(job_id: str, exc: Exception) -> dict:
+    return {
+        "job_id": job_id,
+        "status": "failed",
+        "error": str(exc),
+    }
+
+
+async def _post_callback(callback_url: str, job_id: str, payload: dict) -> None:
+    timeout = float(os.environ.get("CALLBACK_TIMEOUT_SECONDS", "30.0"))
+    max_attempts = max(1, int(os.environ.get("CALLBACK_MAX_ATTEMPTS", "3")))
+    base_delay = float(os.environ.get("CALLBACK_RETRY_DELAY", "1.0"))
+
+    json_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    result_filename = f"{job_id}.json"
+    form_data = {"job_id": job_id, "status": payload["status"]}
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await client.post(
+                    callback_url,
+                    files={"file": (result_filename, json_bytes, "application/json")},
+                    data=form_data,
+                )
+                if response.status_code < 500:
+                    if response.is_success:
+                        log.info(
+                            "Callback succeeded for job %s -> %s (%d)",
+                            job_id,
+                            callback_url,
+                            response.status_code,
+                        )
+                    else:
+                        log.error(
+                            "Callback rejected for job %s -> %s (%d): %s",
+                            job_id,
+                            callback_url,
+                            response.status_code,
+                            response.text,
+                        )
+                    return
+
+                log.warning(
+                    "Callback attempt %d/%d for job %s got %d",
+                    attempt,
+                    max_attempts,
+                    job_id,
+                    response.status_code,
+                )
+            except httpx.RequestError as exc:
+                log.warning(
+                    "Callback attempt %d/%d for job %s failed: %s",
+                    attempt,
+                    max_attempts,
+                    job_id,
+                    exc,
+                )
+
+            if attempt < max_attempts:
+                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+
+    log.error("All %d callback attempts failed for job %s -> %s", max_attempts, job_id, callback_url)
+
+
+async def _run_transcription_job(
+    temp_path: Path,
+    original_filename: str,
+    job_id: str,
+    model: str,
+    language: Optional[str],
+    callback_url: Optional[str],
+) -> None:
+    semaphore = _get_worker_semaphore()
+    guard = semaphore if semaphore is not None else nullcontext()
+
+    payload: dict
+    try:
+        async with guard:
+            t = get_transcriber()
+            size_bytes = temp_path.stat().st_size if temp_path.exists() else 0
+            log.info(
+                "Starting async transcription job %s for %s (size: %d bytes, model=%s, language=%s)",
+                job_id,
+                original_filename,
+                size_bytes,
+                model,
+                language,
+            )
+            result = await asyncio.to_thread(
+                t.transcribe,
+                temp_path,
+                model=model,
+                language=language,
+            )
+            payload = _build_success_payload(job_id, result)
+            log.info(
+                "Completed transcription job %s (%s, %.2fs audio in %.2fs)",
+                job_id,
+                result.language,
+                result.audio_seconds,
+                result.elapsed_seconds,
+            )
+    except (AudioDecodeError, ValueError) as exc:
+        log.warning("Audio decoding/validation error on job %s (%s): %s", job_id, original_filename, exc)
+        payload = _build_failure_payload(job_id, exc)
+    except ModelNotAvailableError as exc:
+        log.error("Model unavailable on job %s: %s", job_id, exc)
+        payload = _build_failure_payload(job_id, exc)
+    except TranscriptionError as exc:
+        log.error("Transcription error on job %s (%s): %s", job_id, original_filename, exc)
+        payload = _build_failure_payload(job_id, exc)
+    except Exception as exc:
+        log.exception("Unexpected error processing job %s (%s): %s", job_id, original_filename, exc)
+        payload = _build_failure_payload(job_id, exc)
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if callback_url:
+        await _post_callback(callback_url, job_id, payload)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _worker_semaphore
+    _worker_semaphore = None
     log.info("Starting Whisper HTTP server...")
     try:
         get_transcriber()
     except Exception as exc:
         log.warning("Pre-loading transcriber failed (models will load lazily): %s", exc)
     yield
+    if active_tasks:
+        log.info("Waiting for %d active transcription task(s) to finish...", len(active_tasks))
+        await asyncio.gather(*list(active_tasks), return_exceptions=True)
     log.info("Shutting down Whisper HTTP server...")
 
 
 app = FastAPI(
     title="Whisper Transcription Service",
     description="HTTP API for transcribing audio files to text using Whisper.",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -74,12 +264,14 @@ def health():
     return {"status": "healthy"}
 
 
-@app.post("/transcribe")
+@app.post("/transcribe", status_code=status.HTTP_202_ACCEPTED)
 async def transcribe(
     file: UploadFile = File(..., description="The audio file to transcribe"),
     model: str = Form("auto", description="Model: auto, turbo, or czechspeech"),
     language: Optional[str] = Form(None, description="Language code e.g. cs, en"),
-    format: str = Form("json", description="Output format: json or txt"),
+    format: str = Form("json", description="Output format (retained for compatibility; callback uses JSON)"),
+    callback_url: Optional[str] = Form(None, description="URL to POST the JSON result file to when finished"),
+    job_id: Optional[str] = Form(None, description="Optional caller-supplied job identifier"),
 ):
     if not file.filename:
         raise HTTPException(
@@ -87,68 +279,41 @@ async def transcribe(
             detail="Filename is required.",
         )
 
+    if model != "auto" and model not in MODELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown model '{model}'. Use auto, {', '.join(MODELS)}.",
+        )
+
+    resolved_callback = callback_url or os.environ.get("WHISPER_DEFAULT_CALLBACK_URL") or None
+    if resolved_callback is not None:
+        resolved_callback = _validate_callback_url(resolved_callback)
+
+    resolved_job_id = job_id.strip() if job_id and job_id.strip() else str(uuid.uuid4())
     suffix = Path(file.filename).suffix or ".mp3"
-    temp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-    temp_path = Path(temp_file.name)
+    temp_path = _save_upload_to_temp(file, suffix)
 
-    try:
-        # Stream file to disk
-        with temp_file as dst:
-            shutil.copyfileobj(file.file, dst)
-
-        t = get_transcriber()
-        log.info("Processing transcription for %s (size: %d bytes, model=%s, language=%s)",
-                 file.filename, temp_path.stat().st_size, model, language)
-
-        result = t.transcribe(
-            temp_path,
+    task = asyncio.create_task(
+        _run_transcription_job(
+            temp_path=temp_path,
+            original_filename=file.filename,
+            job_id=resolved_job_id,
             model=model,
             language=language,
+            callback_url=resolved_callback,
         )
+    )
+    active_tasks.add(task)
+    task.add_done_callback(active_tasks.discard)
 
-        if format.lower() == "txt":
-            return PlainTextResponse(
-                content=result.text,
-                media_type="text/plain; charset=utf-8",
-                headers={"Content-Disposition": f'attachment; filename="{temp_path.stem}.txt"'},
-            )
-
-        return JSONResponse(
-            content={
-                "text": result.text,
-                "language": result.language,
-                "model": result.model,
-                "audio_seconds": round(result.audio_seconds, 2),
-                "elapsed_seconds": round(result.elapsed_seconds, 2),
-                "segments": [
-                    {
-                        "start": round(s.start, 2),
-                        "end": round(s.end, 2),
-                        "text": s.text,
-                    }
-                    for s in result.segments
-                ],
-            }
-        )
-
-    except (AudioDecodeError, ValueError) as exc:
-        log.warning("Audio decoding error on %s: %s", file.filename, exc)
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    except ModelNotAvailableError as exc:
-        log.error("Model unavailable: %s", exc)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
-    except TranscriptionError as exc:
-        log.error("Transcription error on %s: %s", file.filename, exc)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
-    except Exception as exc:
-        log.exception("Unexpected error processing %s: %s", file.filename, exc)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
-    finally:
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except OSError:
-            pass
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "job_id": resolved_job_id,
+            "status": "accepted",
+            "filename": file.filename,
+        },
+    )
 
 
 if __name__ == "__main__":
